@@ -1,0 +1,59 @@
+//go:build ignore
+
+#include<linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/in.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+struct ipv4_lpm_key{
+  __u32 prefixlen;
+  __u32 data;
+};
+
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct ipv4_lpm_key);
+    __type(value, __u32);
+    __uint(map_flags, BPF_F_NO_PREALLOC); 
+    __uint(max_entries, 65535);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} blocked_ips SEC(".maps");
+
+
+SEC("xdp")
+int xdp_prog(struct xdp_md *ctx){
+  void* data = (void*)(long)ctx->data;
+  void* data_end = (void*)(long)ctx->data_end;
+
+  struct ethhdr* eth = data;
+  if((void*)(eth+1)>data_end){
+    return XDP_PASS;
+  }
+  if(eth->h_proto != bpf_htons(ETH_P_IP)){
+    return XDP_PASS;
+  }
+  // only IP protocols left!
+  struct iphdr* ip = (void*)(eth+1);
+  if((void*)(ip+1)>data_end){
+    return XDP_PASS;
+  }
+  __u32 src = bpf_ntohl(ip->saddr);
+  struct ipv4_lpm_key key = {
+    .data = src,
+    .prefixlen = 32,
+  };
+  __u32* blocked = bpf_map_lookup_elem(&blocked_ips, &key);
+  if(blocked && *blocked){
+    //bpf_printk("%u.%u.%u.%u  BLOCKED! ",(src>>24)&0xFF, (src>>16)&0xFF, (src>>8)&0xFF, src&0xFF);
+    bpf_printk(
+      "IT BLOCKED!!!"      
+    );
+    return XDP_DROP;
+  }
+  return XDP_PASS;
+}
+
+char __license[] SEC("license") = "Dual MIT/GPL";

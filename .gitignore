@@ -1,0 +1,4 @@
+*.o
+Snowfall
+*bpfel.go
+*bpfeb.go
