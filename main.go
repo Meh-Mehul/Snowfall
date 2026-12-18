@@ -2,13 +2,17 @@ package main
 
 import (
 	"encoding/binary"
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"log"
 	"net"
 	"os"
-	"os/signal"
-	"syscall"
+)
+
+const (
+	pinDir  = "/sys/fs/bpf/snowfall"
+	linkPin = pinDir + "/xdp_link"
 )
 
 func convertStringToLPMKey(ip string) trie_ebpfIpv4LpmKey {
@@ -21,14 +25,38 @@ func convertStringToLPMKey(ip string) trie_ebpfIpv4LpmKey {
 	}
 }
 
+// down detaches the firewall and removes everything pinned by a previous run.
+func down() {
+	l, err := link.LoadPinnedLink(linkPin, nil)
+	if err != nil {
+		log.Fatalf("Loading pinned link: %s", err)
+	}
+	if err := l.Unpin(); err != nil {
+		log.Fatalf("Unpinning link: %s", err)
+	}
+	l.Close() // last reference is gone, so XDP is detached
+	if err := os.RemoveAll(pinDir); err != nil {
+		log.Fatalf("Removing pins: %s", err)
+	}
+	log.Println("Snowfall is down")
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "down" {
+		down()
+		return
+	}
 	var ipToBlock = "57.131.143.82/32"
 	key := convertStringToLPMKey(ipToBlock)
 	if err := rlimit.RemoveMemlock(); err != nil {
-		log.Fatalf("Removing memlock:", err)
+		log.Fatalf("Removing memlock: %s", err)
+	}
+	if err := os.MkdirAll(pinDir, 0o700); err != nil {
+		log.Fatalf("Creating %s (is bpffs mounted?): %s", pinDir, err)
 	}
 	var objs trie_ebpfObjects
-	if err := loadTrie_ebpfObjects(&objs, nil); err != nil {
+	opts := &ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: pinDir}}
+	if err := loadTrie_ebpfObjects(&objs, opts); err != nil {
 		log.Fatal("Loading eBPF objects:", err)
 	}
 	defer objs.Close()
@@ -41,18 +69,17 @@ func main() {
 	if err := objs.trie_ebpfMaps.BlockedIps.Put(&key, uint32(1)); err != nil {
 		log.Fatalf("Error adding to Map: %s", err)
 	}
-	link, err := link.AttachXDP(link.XDPOptions{
+	l, err := link.AttachXDP(link.XDPOptions{
 		Program:   objs.XdpProg,
 		Interface: iface.Index,
 		Flags:     link.XDPGenericMode,
 	})
 	if err != nil {
-		log.Fatalf("Attaching XDP:", err)
+		log.Fatalf("Attaching XDP: %s", err)
 	}
-	defer link.Close()
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
-
-	log.Println("Detaching XDP program and exiting...")
+	defer l.Close() // the pin keeps the link alive after we exit
+	if err := l.Pin(linkPin); err != nil {
+		log.Fatalf("Pinning link: %s", err)
+	}
+	log.Printf("Snowfall is up on %s", ifname)
 }
