@@ -8,7 +8,9 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"log"
 	"net"
+	"net/netip"
 	"os"
+	"strings"
 )
 
 const (
@@ -16,14 +18,25 @@ const (
 	linkPin = pinDir + "/xdp_link"
 )
 
-func convertStringToLPMKey(ip string) trie_ebpfIpv4LpmKey {
-	ip_rep, ipNet, _ := net.ParseCIDR(ip)
-	ip4 := ip_rep.To4()
-	maskLen, _ := ipNet.Mask.Size()
-	return trie_ebpfIpv4LpmKey{
-		Prefixlen: uint32(maskLen),
-		Data:      [4]uint8(ip4),
+func parseLPMKey(s string) (trie_ebpfIpv4LpmKey, error) {
+	cidr := s
+	if !strings.Contains(cidr, "/") {
+		cidr += "/32" // just to be consisent
+		// im assuming an IP with no mask is
+		// an absolute matched-case
 	}
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return trie_ebpfIpv4LpmKey{}, fmt.Errorf("invalid address %q: %w", s, err)
+	}
+	if !p.Addr().Is4() {
+		return trie_ebpfIpv4LpmKey{}, fmt.Errorf("invalid address %q: only IPv4 is supported", s)
+	}
+	p = p.Masked()
+	return trie_ebpfIpv4LpmKey{
+		Prefixlen: uint32(p.Bits()),
+		Data:      p.Addr().As4(),
+	}, nil
 }
 
 // down detaches the firewall and removes everything pinned by a previous run.
@@ -67,6 +80,50 @@ func stats() {
 	}
 }
 
+// up loads the program, adds the rules, and attaches to the interface. The pins
+// keep the firewall running after this process exits.
+func up() error {
+	ifname := "eth0"
+	ipToBlock := "1.1.0.0/16"
+	key, err := parseLPMKey(ipToBlock)
+	if err != nil {
+		return err
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return fmt.Errorf("removing memlock: %w", err)
+	}
+	if err := os.MkdirAll(pinDir, 0o700); err != nil {
+		return fmt.Errorf("creating %s (is bpffs mounted?): %w", pinDir, err)
+	}
+	var objs trie_ebpfObjects
+	opts := &ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: pinDir}}
+	if err := loadTrie_ebpfObjects(&objs, opts); err != nil {
+		return fmt.Errorf("loading eBPF objects: %w", err)
+	}
+	defer objs.Close()
+	iface, err := net.InterfaceByName(ifname)
+	if err != nil {
+		return fmt.Errorf("getting interface %s: %w", ifname, err)
+	}
+	if err := objs.BlockedIps.Put(&key, uint32(1)); err != nil {
+		return fmt.Errorf("blocking %s: %w", ipToBlock, err)
+	}
+	l, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.XdpProg,
+		Interface: iface.Index,
+		Flags:     link.XDPGenericMode,
+	})
+	if err != nil {
+		return fmt.Errorf("attaching XDP: %w", err)
+	}
+	defer l.Close() // the pin keeps the link alive after we exit
+	if err := l.Pin(linkPin); err != nil {
+		return fmt.Errorf("pinning link: %w", err)
+	}
+	log.Printf("Snowfall is up on %s", ifname)
+	return nil
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "down" {
 		down()
@@ -76,40 +133,7 @@ func main() {
 		stats()
 		return
 	}
-	var ipToBlock = "1.1.0.0/16"
-	key := convertStringToLPMKey(ipToBlock)
-	if err := rlimit.RemoveMemlock(); err != nil {
-		log.Fatalf("Removing memlock: %s", err)
+	if err := up(); err != nil {
+		log.Fatalf("Starting Snowfall: %s", err)
 	}
-	if err := os.MkdirAll(pinDir, 0o700); err != nil {
-		log.Fatalf("Creating %s (is bpffs mounted?): %s", pinDir, err)
-	}
-	var objs trie_ebpfObjects
-	opts := &ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: pinDir}}
-	if err := loadTrie_ebpfObjects(&objs, opts); err != nil {
-		log.Fatal("Loading eBPF objects:", err)
-	}
-	defer objs.Close()
-	ifname := "eth0"
-	iface, err := net.InterfaceByName(ifname)
-	if err != nil {
-		log.Fatalf("Getting interface %s: %s", ifname, err)
-	}
-
-	if err := objs.trie_ebpfMaps.BlockedIps.Put(&key, uint32(1)); err != nil {
-		log.Fatalf("Error adding to Map: %s", err)
-	}
-	l, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpProg,
-		Interface: iface.Index,
-		Flags:     link.XDPGenericMode,
-	})
-	if err != nil {
-		log.Fatalf("Attaching XDP: %s", err)
-	}
-	defer l.Close() // the pin keeps the link alive after we exit
-	if err := l.Pin(linkPin); err != nil {
-		log.Fatalf("Pinning link: %s", err)
-	}
-	log.Printf("Snowfall is up on %s", ifname)
 }
