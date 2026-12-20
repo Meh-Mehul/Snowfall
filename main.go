@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/cilium/ebpf"
@@ -23,7 +22,7 @@ func convertStringToLPMKey(ip string) trie_ebpfIpv4LpmKey {
 	maskLen, _ := ipNet.Mask.Size()
 	return trie_ebpfIpv4LpmKey{
 		Prefixlen: uint32(maskLen),
-		Data:      binary.BigEndian.Uint32(ip4),
+		Data:      [4]uint8(ip4),
 	}
 }
 
@@ -77,7 +76,7 @@ func main() {
 		stats()
 		return
 	}
-	var ipToBlock = "57.131.143.82/32"
+	var ipToBlock = "1.1.0.0/16"
 	key := convertStringToLPMKey(ipToBlock)
 	if err := rlimit.RemoveMemlock(); err != nil {
 		log.Fatalf("Removing memlock: %s", err)

@@ -9,7 +9,7 @@
 
 struct ipv4_lpm_key{
   __u32 prefixlen;
-  __u32 data;
+  __u8 data[4];
 };
 
 
@@ -60,14 +60,14 @@ int xdp_prog(struct xdp_md *ctx){
   if((void*)(ip+1)>data_end){
     return verdict(V_PASS, XDP_PASS);
   }
-  __u32 src = bpf_ntohl(ip->saddr);
-  struct ipv4_lpm_key key = {
-    .data = src,
-    .prefixlen = 32,
-  };
+  // no need for earlier ntohl 
+  // as it was messing up the 
+  // LPM for lower byte orders.
+  struct ipv4_lpm_key key = {.prefixlen = 32};
+  __builtin_memcpy(key.data, &ip->saddr, 4); // copies
+  // in same byte order
   __u32* blocked = bpf_map_lookup_elem(&blocked_ips, &key);
   if(blocked && *blocked){
-    //bpf_printk("%u.%u.%u.%u  BLOCKED! ",(src>>24)&0xFF, (src>>16)&0xFF, (src>>8)&0xFF, src&0xFF);
     return verdict(V_DROP_BLOCKLIST, XDP_DROP);
   }
   return verdict(V_PASS, XDP_PASS);
