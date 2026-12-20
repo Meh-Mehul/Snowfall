@@ -22,6 +22,26 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } blocked_ips SEC(".maps");
 
+// index into stats; keep in sync with verdictNames in main.go
+enum verdict { V_PASS, V_DROP_BLOCKLIST, V_MAX };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, V_MAX);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} stats SEC(".maps");
+
+// counts the verdict, then returns the XDP action
+static __always_inline int verdict(__u32 v, int action){
+  __u64* count = bpf_map_lookup_elem(&stats, &v);
+  if(count){
+    (*count)++;
+  }
+  return action;
+}
+
 
 SEC("xdp")
 int xdp_prog(struct xdp_md *ctx){
@@ -30,15 +50,15 @@ int xdp_prog(struct xdp_md *ctx){
 
   struct ethhdr* eth = data;
   if((void*)(eth+1)>data_end){
-    return XDP_PASS;
+    return verdict(V_PASS, XDP_PASS);
   }
   if(eth->h_proto != bpf_htons(ETH_P_IP)){
-    return XDP_PASS;
+    return verdict(V_PASS, XDP_PASS);
   }
   // only IP protocols left!
   struct iphdr* ip = (void*)(eth+1);
   if((void*)(ip+1)>data_end){
-    return XDP_PASS;
+    return verdict(V_PASS, XDP_PASS);
   }
   __u32 src = bpf_ntohl(ip->saddr);
   struct ipv4_lpm_key key = {
@@ -48,12 +68,9 @@ int xdp_prog(struct xdp_md *ctx){
   __u32* blocked = bpf_map_lookup_elem(&blocked_ips, &key);
   if(blocked && *blocked){
     //bpf_printk("%u.%u.%u.%u  BLOCKED! ",(src>>24)&0xFF, (src>>16)&0xFF, (src>>8)&0xFF, src&0xFF);
-    bpf_printk(
-      "IT BLOCKED!!!"      
-    );
-    return XDP_DROP;
+    return verdict(V_DROP_BLOCKLIST, XDP_DROP);
   }
-  return XDP_PASS;
+  return verdict(V_PASS, XDP_PASS);
 }
 
 char __license[] SEC("license") = "Dual MIT/GPL";

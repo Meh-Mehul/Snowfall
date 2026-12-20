@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
@@ -28,22 +30,51 @@ func convertStringToLPMKey(ip string) trie_ebpfIpv4LpmKey {
 // down detaches the firewall and removes everything pinned by a previous run.
 func down() {
 	l, err := link.LoadPinnedLink(linkPin, nil)
-	if err != nil {
+	if err == nil {
+		if err := l.Unpin(); err != nil {
+			log.Fatalf("Unpinning link: %s", err)
+		}
+		l.Close() // last reference is gone, so XDP is detached
+	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Fatalf("Loading pinned link: %s", err)
 	}
-	if err := l.Unpin(); err != nil {
-		log.Fatalf("Unpinning link: %s", err)
-	}
-	l.Close() // last reference is gone, so XDP is detached
+	// a missing link means up failed halfway: still remove the leftover maps
 	if err := os.RemoveAll(pinDir); err != nil {
 		log.Fatalf("Removing pins: %s", err)
 	}
 	log.Println("Snowfall is down")
 }
 
+// verdictNames is indexed by enum verdict in trie_ebpf.c.
+var verdictNames = []string{"passed", "dropped (blocklist)"}
+
+// stats prints the packet counters of the running firewall.
+func stats() {
+	m, err := ebpf.LoadPinnedMap(pinDir+"/stats", nil)
+	if err != nil {
+		log.Fatalf("Opening stats (is Snowfall up?): %s", err)
+	}
+	defer m.Close()
+	for i, name := range verdictNames {
+		var perCPU []uint64
+		if err := m.Lookup(uint32(i), &perCPU); err != nil {
+			log.Fatalf("Reading stats: %s", err)
+		}
+		var total uint64
+		for _, n := range perCPU {
+			total += n
+		}
+		fmt.Printf("%-20s %d\n", name, total)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "down" {
 		down()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "stats" {
+		stats()
 		return
 	}
 	var ipToBlock = "57.131.143.82/32"
