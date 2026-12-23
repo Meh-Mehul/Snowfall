@@ -52,51 +52,110 @@ func packet(src string) []byte {
 	return pkt
 }
 
-func addRule(t *testing.T, m *ebpf.Map, cidr string) {
+func mustAddRule(t *testing.T, m *ebpf.Map, cidr string) {
 	t.Helper()
-	key, err := parseLPMKey(cidr)
+	if err := addRule(m, cidr); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expect sends one packet through the program and checks the XDP action.
+func expect(t *testing.T, objs *dataplaneObjects, pkt []byte, want uint32, why string) {
+	t.Helper()
+	got, err := objs.XdpProg.Run(&ebpf.RunOptions{Data: pkt})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Put(&key, uint32(1)); err != nil {
+	if got != want {
+		t.Errorf("got action %d, want %d (%s)", got, want, why)
+	}
+}
+
+// expectStats checks every counter; verdicts missing from want must be 0.
+func expectStats(t *testing.T, objs *dataplaneObjects, want map[string]uint64) {
+	t.Helper()
+	counters, err := readStats(objs.Stats)
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, c := range counters {
+		if c.Packets != want[c.Name] {
+			t.Errorf("counter %q: got %d, want %d", c.Name, c.Packets, want[c.Name])
+		}
+	}
+}
+
+// Needs no root: catches an enum verdict change that Go doesn't know about.
+func TestVerdictNamesMatchC(t *testing.T) {
+	spec, err := loadDataplane()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(verdictNames), int(spec.Maps["stats"].MaxEntries); got != want {
+		t.Errorf("verdictNames has %d entries, enum verdict has %d", got, want)
 	}
 }
 
 func TestAllowlistBeatsBlocklist(t *testing.T) {
 	objs := loadForTest(t)
-	addRule(t, objs.BlockedIps, "1.1.0.0/16")
-	addRule(t, objs.AllowlistIps, "1.1.1.1")
+	mustAddRule(t, objs.BlockedIps, "1.1.0.0/16")
+	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
 
-	tests := []struct {
-		src  string
-		want uint32
-		why  string
-	}{
-		{"1.1.1.1", xdpPass, "allowed, although its /16 is blocked"},
-		{"1.1.1.2", xdpDrop, "blocked by the /16 and not allowed"},
-		{"8.8.8.8", xdpPass, "matches no rule"},
-	}
-	for _, tt := range tests {
-		got, err := objs.XdpProg.Run(&ebpf.RunOptions{Data: packet(tt.src)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != tt.want {
-			t.Errorf("%s: got %d, want %d (%s)", tt.src, got, tt.want, tt.why)
-		}
-	}
+	expect(t, objs, packet("1.1.1.1"), xdpPass, "allowed, although its /16 is blocked")
+	expect(t, objs, packet("1.1.1.2"), xdpDrop, "blocked by the /16 and not allowed")
+	expect(t, objs, packet("8.8.8.8"), xdpPass, "matches no rule")
 
-	// exactly one packet (1.1.1.1) should be counted as allowlisted
-	var perCPU []uint64
-	if err := objs.Stats.Lookup(uint32(2), &perCPU); err != nil { // V_ALLOWLIST
+	expectStats(t, objs, map[string]uint64{
+		"passed":              1,
+		"passed (allowlist)":  1,
+		"dropped (blocklist)": 1,
+	})
+}
+
+func TestDefaultDrop(t *testing.T) {
+	objs := loadForTest(t)
+	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
+	want := Config{DefaultDrop: true, EventSample: 1, RateLimitPPS: 2, RateLimitBurst: 3}
+	if err := writeConfig(objs.Config, want); err != nil {
 		t.Fatal(err)
 	}
-	var total uint64
-	for _, n := range perCPU {
-		total += n
+	if got, err := readConfig(objs.Config); err != nil || got != want {
+		t.Fatalf("config: got %+v, %v; want %+v", got, err, want)
 	}
-	if total != 1 {
-		t.Errorf("allowlist counter: got %d, want 1", total)
+	arp := packet("8.8.8.8")
+	arp[12], arp[13] = 0x08, 0x06 // EtherType: ARP
+
+	expect(t, objs, packet("1.1.1.1"), xdpPass, "allowlisted")
+	expect(t, objs, packet("8.8.8.8"), xdpDrop, "matches no rule")
+	expect(t, objs, arp, xdpPass, "default drop must not break ARP")
+
+	expectStats(t, objs, map[string]uint64{
+		"passed (allowlist)": 1,
+		"dropped (default)":  1,
+		"passed (not ipv4)":  1,
+	})
+}
+
+func TestRuleHitsAndDelete(t *testing.T) {
+	objs := loadForTest(t)
+	mustAddRule(t, objs.BlockedIps, "10.1.2.3/8")
+	expect(t, objs, packet("10.9.9.9"), xdpDrop, "blocked by the /8")
+	expect(t, objs, packet("10.0.0.1"), xdpDrop, "blocked by the /8")
+
+	rules, err := readRules(objs.BlockedIps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Rule{Prefix: netip.MustParsePrefix("10.0.0.0/8"), Hits: 2}
+	if len(rules) != 1 || rules[0] != want {
+		t.Errorf("rules: got %v, want [%v]", rules, want)
+	}
+
+	if err := deleteRule(objs.BlockedIps, "10.0.0.0/8"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, objs, packet("10.9.9.9"), xdpPass, "rule was deleted")
+	if err := deleteRule(objs.BlockedIps, "10.0.0.0/8"); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("deleting a missing rule: got %v, want ErrKeyNotExist", err)
 	}
 }

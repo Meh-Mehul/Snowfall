@@ -16,7 +16,11 @@ func main() {
 		dp.Stats()
 		return
 	}
-	if err := dp.Up(); err != nil {
+	if err := dp.Up("eth0"); err != nil {
 		log.Fatalf("Starting Snowfall: %s", err)
+	}
+	// test rule, until the control plane provides them
+	if err := dp.AddRule(dp.Blocklist, "1.1.0.0/16"); err != nil {
+		log.Fatalf("Adding test rule: %s", err)
 	}
 }

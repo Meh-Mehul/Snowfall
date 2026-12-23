@@ -61,36 +61,187 @@ func Down() {
 	log.Println("Snowfall is down")
 }
 
-// In same order as the bpf's file
-var verdictNames = []string{"passed", "dropped (blocklist)", "allowlisted"}
+type List string
 
-func Stats() {
-	m, err := ebpf.LoadPinnedMap(pinDir+"/stats", nil)
+const (
+	Blocklist List = "blocked_ips"
+	Allowlist List = "allowlist_ips"
+)
+
+type Rule struct {
+	Prefix netip.Prefix
+	Hits   uint64
+}
+
+type Config struct {
+	DefaultDrop    bool
+	EventSample    uint32
+	RateLimitPPS   uint32
+	RateLimitBurst uint32
+}
+
+type Counter struct {
+	Name    string
+	Packets uint64
+}
+
+// In same order as the bpf's file
+var verdictNames = []string{
+	"passed",
+	"passed (not ipv4)",
+	"passed (allowlist)",
+	"dropped (blocklist)",
+	"dropped (default)",
+	"dropped (port)",
+	"dropped (rate limit)",
+	"dns blocked",
+}
+
+// withMap runs fn on a pinned map of the running dataplane.
+func withMap(name string, fn func(*ebpf.Map) error) error {
+	m, err := ebpf.LoadPinnedMap(pinDir+"/"+name, nil)
 	if err != nil {
-		log.Fatalf("Opening stats (is Snowfall up?): %s", err)
+		return fmt.Errorf("opening %s (is Snowfall up?): %w", name, err)
 	}
 	defer m.Close()
-	for i, name := range verdictNames {
-		var perCPU []uint64
-		if err := m.Lookup(uint32(i), &perCPU); err != nil {
-			log.Fatalf("Reading stats: %s", err)
-		}
-		var total uint64
-		for _, n := range perCPU {
-			total += n
-		}
-		fmt.Printf("%-20s %d\n", name, total)
+	return fn(m)
+}
+
+// AddRule adds an address or CIDR to a list.
+// Already existing rule resets the hist counter
+func AddRule(l List, cidr string) error {
+	return withMap(string(l), func(m *ebpf.Map) error { return addRule(m, cidr) })
+}
+
+func DeleteRule(l List, cidr string) error {
+	return withMap(string(l), func(m *ebpf.Map) error { return deleteRule(m, cidr) })
+}
+
+func Rules(l List) ([]Rule, error) {
+	var rules []Rule
+	err := withMap(string(l), func(m *ebpf.Map) (err error) {
+		rules, err = readRules(m)
+		return err
+	})
+	return rules, err
+}
+
+func SetConfig(c Config) error {
+	return withMap("config", func(m *ebpf.Map) error { return writeConfig(m, c) })
+}
+
+// GetConfig returns the current runtime defaults.
+func GetConfig() (Config, error) {
+	var c Config
+	err := withMap("config", func(m *ebpf.Map) (err error) {
+		c, err = readConfig(m)
+		return err
+	})
+	return c, err
+}
+
+// ReadStats returns one counter per verdict.
+func ReadStats() ([]Counter, error) {
+	var counters []Counter
+	err := withMap("stats", func(m *ebpf.Map) (err error) {
+		counters, err = readStats(m)
+		return err
+	})
+	return counters, err
+}
+
+// Stats prints the counters
+func Stats() {
+	counters, err := ReadStats()
+	if err != nil {
+		log.Fatalf("Reading stats: %s", err)
+	}
+	for _, c := range counters {
+		fmt.Printf("%-22s %d\n", c.Name, c.Packets)
 	}
 }
 
-// Ups the dataplane
-func Up() error {
-	ifname := "eth0"
-	ipToBlock := "1.1.0.0/16"
-	key, err := parseLPMKey(ipToBlock)
+func addRule(m *ebpf.Map, cidr string) error {
+	key, err := parseLPMKey(cidr)
 	if err != nil {
 		return err
 	}
+	if err := m.Put(&key, &dataplaneRule{}); err != nil {
+		return fmt.Errorf("adding %s: %w", cidr, err)
+	}
+	return nil
+}
+
+func deleteRule(m *ebpf.Map, cidr string) error {
+	key, err := parseLPMKey(cidr)
+	if err != nil {
+		return err
+	}
+	if err := m.Delete(&key); err != nil {
+		return fmt.Errorf("deleting %s: %w", cidr, err)
+	}
+	return nil
+}
+
+func readRules(m *ebpf.Map) ([]Rule, error) {
+	var (
+		rules []Rule
+		key   dataplaneIpv4LpmKey
+		val   dataplaneRule
+	)
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		rules = append(rules, Rule{
+			Prefix: netip.PrefixFrom(netip.AddrFrom4(key.Data), int(key.Prefixlen)),
+			Hits:   val.Hits,
+		})
+	}
+	return rules, it.Err()
+}
+
+func writeConfig(m *ebpf.Map, c Config) error {
+	raw := dataplaneConfig{
+		EventSample:    c.EventSample,
+		RateLimitPps:   c.RateLimitPPS,
+		RateLimitBurst: c.RateLimitBurst,
+	}
+	if c.DefaultDrop {
+		raw.DefaultDrop = 1
+	}
+	return m.Put(uint32(0), &raw)
+}
+
+func readConfig(m *ebpf.Map) (Config, error) {
+	var raw dataplaneConfig
+	if err := m.Lookup(uint32(0), &raw); err != nil {
+		return Config{}, err
+	}
+	return Config{
+		DefaultDrop:    raw.DefaultDrop != 0,
+		EventSample:    raw.EventSample,
+		RateLimitPPS:   raw.RateLimitPps,
+		RateLimitBurst: raw.RateLimitBurst,
+	}, nil
+}
+
+func readStats(m *ebpf.Map) ([]Counter, error) {
+	counters := make([]Counter, len(verdictNames))
+	for i, name := range verdictNames {
+		var perCPU []uint64
+		if err := m.Lookup(uint32(i), &perCPU); err != nil {
+			return nil, err
+		}
+		counters[i].Name = name
+		for _, n := range perCPU {
+			counters[i].Packets += n
+		}
+	}
+	return counters, nil
+}
+
+// Up loads the dataplane and attaches it to an interface. It adds no rules:
+// those come from AddRule and SetConfig.
+func Up(ifname string) error {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return fmt.Errorf("removing memlock: %w", err)
 	}
@@ -100,15 +251,15 @@ func Up() error {
 	var objs dataplaneObjects
 	opts := &ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: pinDir}}
 	if err := loadDataplaneObjects(&objs, opts); err != nil {
+		if errors.Is(err, ebpf.ErrMapIncompatible) {
+			return fmt.Errorf("pinned maps are from another version, run down first: %w", err)
+		}
 		return fmt.Errorf("loading eBPF objects: %w", err)
 	}
 	defer objs.Close()
 	iface, err := net.InterfaceByName(ifname)
 	if err != nil {
 		return fmt.Errorf("getting interface %s: %w", ifname, err)
-	}
-	if err := objs.BlockedIps.Put(&key, uint32(1)); err != nil {
-		return fmt.Errorf("blocking %s: %w", ipToBlock, err)
 	}
 	l, err := link.AttachXDP(link.XDPOptions{
 		Program:   objs.XdpProg,
