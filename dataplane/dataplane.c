@@ -8,6 +8,8 @@
 #include <bpf/bpf_endian.h>
 
 
+
+
 // I donot like ipv6, so its not supported
 struct ipv4_lpm_key{
   __u32 prefixlen;
@@ -17,12 +19,11 @@ struct ipv4_lpm_key{
 // Earlier i had integer value for each type
 // of trie, now its a more generic rule
 struct rule{
-  __u64 hits; // packets Even better
+  __u64 hits; // Even better
   // as it helps me to maintain stats
 };
 
-// A more generic thing than finegraining
-// based on off separate allow and block lists
+// global rule store
 struct config{
   __u32 default_drop;     // 1 = drop IPv4 packets that match no rule
   __u32 event_sample;     
@@ -94,6 +95,22 @@ static __always_inline int verdict(__u32 v, int action){
 }
 
 
+
+struct proto_port{
+  __u8  proto;  
+  __u8  pad;    // always 0, the hash compares every byte of the key
+  __u16 port;   // 0 means any ports is blocked
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct proto_port);
+  __type(value, struct rule);
+  __uint(max_entries, 1024);
+  __uint(pinning, LIBBPF_PIN_BY_NAME);
+} blocked_ports_protocol SEC(".maps");
+
+
 SEC("xdp")
 int xdp_prog(struct xdp_md *ctx){
   void* data = (void*)(long)ctx->data;
@@ -103,6 +120,7 @@ int xdp_prog(struct xdp_md *ctx){
   if((void*)(eth+1)>data_end){
     return verdict(V_PASS_NOT_IPV4, XDP_PASS);
   }
+
   if(eth->h_proto != bpf_htons(ETH_P_IP)){
     return verdict(V_PASS_NOT_IPV4, XDP_PASS);
   }
@@ -130,8 +148,22 @@ int xdp_prog(struct xdp_md *ctx){
     return verdict(V_DROP_BLOCKLIST, XDP_DROP);
   }
 
+  struct proto_port pp = {.proto = ip->protocol};
+  struct rule* hit = bpf_map_lookup_elem(&blocked_ports_protocol, &pp);
 
-
+  // later fragments carry no TCP/UDP header, so no port to read
+  int first = !(ip->frag_off & bpf_htons(0x1FFF));
+  if(!hit && first && (pp.proto == IPPROTO_TCP || pp.proto == IPPROTO_UDP)){
+    __be16* ports = (void*)ip + ip->ihl * 4;        // [0] source, [1] destination
+    if(ip->ihl >= 5 && (void*)(ports+2) <= data_end){
+      pp.port = bpf_ntohs(ports[1]);
+      hit = bpf_map_lookup_elem(&blocked_ports_protocol, &pp);
+    }
+  }
+  if(hit){
+    __sync_fetch_and_add(&hit->hits, 1);
+    return verdict(V_DROP_PORT, XDP_DROP);
+  }
   // below here, the IP does not match any rule
   __u32 zero = 0;
   struct config* cfg = bpf_map_lookup_elem(&config, &zero);

@@ -22,6 +22,12 @@ const (
 	linkPin = pinDir + "/xdp_link"
 )
 
+// IP protocol numbers that have ports
+const (
+	protoTCP = 6
+	protoUDP = 17
+)
+
 func parseLPMKey(s string) (dataplaneIpv4LpmKey, error) {
 	cidr := s
 	if !strings.Contains(cidr, "/") {
@@ -71,6 +77,13 @@ const (
 type Rule struct {
 	Prefix netip.Prefix
 	Hits   uint64
+}
+
+// PortRule blocks one destination port, or a whole protocol if Port is 0
+type PortRule struct {
+	Proto uint8 // IP protocol number: 1 ICMP, 6 TCP, 17 UDP
+	Port  uint16
+	Hits  uint64
 }
 
 type Config struct {
@@ -126,6 +139,27 @@ func Rules(l List) ([]Rule, error) {
 	return rules, err
 }
 
+const portMap = "blocked_ports_protocol"
+
+// AddPortRule blocks a destination port, or the whole protocol if port is 0.
+// Like AddRule, it resets the hit counter of an existing rule
+func AddPortRule(proto uint8, port uint16) error {
+	return withMap(portMap, func(m *ebpf.Map) error { return addPortRule(m, proto, port) })
+}
+
+func DeletePortRule(proto uint8, port uint16) error {
+	return withMap(portMap, func(m *ebpf.Map) error { return deletePortRule(m, proto, port) })
+}
+
+func PortRules() ([]PortRule, error) {
+	var rules []PortRule
+	err := withMap(portMap, func(m *ebpf.Map) (err error) {
+		rules, err = readPortRules(m)
+		return err
+	})
+	return rules, err
+}
+
 func SetConfig(c Config) error {
 	return withMap("config", func(m *ebpf.Map) error { return writeConfig(m, c) })
 }
@@ -150,7 +184,6 @@ func ReadStats() ([]Counter, error) {
 	return counters, err
 }
 
-// Stats prints the counters
 func Stats() {
 	counters, err := ReadStats()
 	if err != nil {
@@ -170,6 +203,37 @@ func addRule(m *ebpf.Map, cidr string) error {
 		return fmt.Errorf("adding %s: %w", cidr, err)
 	}
 	return nil
+}
+
+func addPortRule(m *ebpf.Map, proto uint8, port uint16) error {
+	// only TCP and UDP ports are read, so any other port rule never matches
+	if port != 0 && proto != protoTCP && proto != protoUDP {
+		return fmt.Errorf("protocol %d has no ports, use port 0 to block all of it", proto)
+	}
+	if err := m.Put(&dataplaneProtoPort{Proto: proto, Port: port}, &dataplaneRule{}); err != nil {
+		return fmt.Errorf("adding protocol %d port %d: %w", proto, port, err)
+	}
+	return nil
+}
+
+func deletePortRule(m *ebpf.Map, proto uint8, port uint16) error {
+	if err := m.Delete(&dataplaneProtoPort{Proto: proto, Port: port}); err != nil {
+		return fmt.Errorf("deleting protocol %d port %d: %w", proto, port, err)
+	}
+	return nil
+}
+
+func readPortRules(m *ebpf.Map) ([]PortRule, error) {
+	var (
+		rules []PortRule
+		key   dataplaneProtoPort
+		val   dataplaneRule
+	)
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		rules = append(rules, PortRule{Proto: key.Proto, Port: key.Port, Hits: val.Hits})
+	}
+	return rules, it.Err()
 }
 
 func deleteRule(m *ebpf.Map, cidr string) error {

@@ -52,6 +52,16 @@ func packet(src string) []byte {
 	return pkt
 }
 
+// l4Packet is packet plus a protocol and the first 4 bytes of a TCP/UDP header
+// (the ports). options adds that many bytes of IPv4 options in between.
+func l4Packet(src string, proto uint8, dport uint16, options int) []byte {
+	pkt := packet(src)
+	pkt[14] = 0x40 | byte((20+options)/4) // header length, in 4-byte words
+	pkt[14+9] = proto
+	pkt = append(pkt, make([]byte, options)...)
+	return append(pkt, 0x30, 0x39, byte(dport>>8), byte(dport)) // source port 12345
+}
+
 func mustAddRule(t *testing.T, m *ebpf.Map, cidr string) {
 	t.Helper()
 	if err := addRule(m, cidr); err != nil {
@@ -157,5 +167,58 @@ func TestRuleHitsAndDelete(t *testing.T) {
 	expect(t, objs, packet("10.9.9.9"), xdpPass, "rule was deleted")
 	if err := deleteRule(objs.BlockedIps, "10.0.0.0/8"); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Errorf("deleting a missing rule: got %v, want ErrKeyNotExist", err)
+	}
+}
+
+func TestPortRules(t *testing.T) {
+	objs := loadForTest(t)
+	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
+	const icmp = 1
+	for _, r := range []PortRule{{Proto: protoTCP, Port: 23}, {Proto: icmp}} {
+		if err := addPortRule(objs.BlockedPortsProtocol, r.Proto, r.Port); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	src := "8.8.8.8"
+	expect(t, objs, l4Packet(src, protoTCP, 23, 0), xdpDrop, "tcp/23 is blocked")
+	expect(t, objs, l4Packet(src, protoTCP, 23, 8), xdpDrop, "tcp/23 behind IPv4 options")
+	expect(t, objs, l4Packet(src, protoTCP, 80, 0), xdpPass, "tcp/80 is not blocked")
+	expect(t, objs, l4Packet(src, protoUDP, 23, 0), xdpPass, "udp/23 is not blocked")
+	expect(t, objs, l4Packet(src, icmp, 0, 0), xdpDrop, "all ICMP is blocked")
+	expect(t, objs, l4Packet("1.1.1.1", protoTCP, 23, 0), xdpPass, "the allowlist wins")
+
+	fragment := l4Packet(src, protoTCP, 23, 0)
+	fragment[14+7] = 1 // fragment offset: not the first one, so not a TCP header
+	expect(t, objs, fragment, xdpPass, "a later fragment has no port")
+
+	expectStats(t, objs, map[string]uint64{
+		"passed":             3,
+		"passed (allowlist)": 1,
+		"dropped (port)":     3,
+	})
+
+	rules, err := readPortRules(objs.BlockedPortsProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := map[PortRule]bool{}
+	for _, r := range rules {
+		hits[r] = true
+	}
+	if len(rules) != 2 || !hits[PortRule{protoTCP, 23, 2}] || !hits[PortRule{icmp, 0, 1}] {
+		t.Errorf("rules: got %v, want tcp/23 with 2 hits and icmp with 1", rules)
+	}
+
+	if err := deletePortRule(objs.BlockedPortsProtocol, protoTCP, 23); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, objs, l4Packet(src, protoTCP, 23, 0), xdpPass, "rule was deleted")
+}
+
+// Needs no root: the rule is rejected before the map is used.
+func TestPortRuleNeedsTCPOrUDP(t *testing.T) {
+	if err := addPortRule(nil, 1, 8); err == nil {
+		t.Error("icmp with a port: expected an error")
 	}
 }
