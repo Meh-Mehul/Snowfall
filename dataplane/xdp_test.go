@@ -1,4 +1,4 @@
-package main
+package dataplane
 
 import (
 	"errors"
@@ -18,19 +18,19 @@ const (
 
 // loadForTest loads the XDP program with unpinned maps, so the test never
 // touches a running Snowfall. It skips the test when not run as root.
-func loadForTest(t *testing.T) *trie_ebpfObjects {
+func loadForTest(t *testing.T) *dataplaneObjects {
 	t.Helper()
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("needs root (build with go test -c, then run with sudo): %s", err)
 	}
-	spec, err := loadTrie_ebpf()
+	spec, err := loadDataplane()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range spec.Maps {
 		m.Pinning = ebpf.PinNone
 	}
-	var objs trie_ebpfObjects
+	var objs dataplaneObjects
 	if err := spec.LoadAndAssign(&objs, nil); err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			t.Skipf("needs root: %s", err)
