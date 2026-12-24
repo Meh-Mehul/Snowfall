@@ -125,7 +125,7 @@ func TestAllowlistBeatsBlocklist(t *testing.T) {
 func TestDefaultDrop(t *testing.T) {
 	objs := loadForTest(t)
 	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
-	want := Config{DefaultDrop: true, EventSample: 1, RateLimitPPS: 2, RateLimitBurst: 3}
+	want := Config{DefaultDrop: true, RateLimitPPS: 2, RateLimitBurst: 3}
 	if err := writeConfig(objs.Config, want); err != nil {
 		t.Fatal(err)
 	}

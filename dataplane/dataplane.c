@@ -7,7 +7,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-
+#define MAX_ENTRIES 65535
 
 
 // I donot like ipv6, so its not supported
@@ -26,8 +26,8 @@ struct rule{
 // global rule store
 struct config{
   __u32 default_drop;     // 1 = drop IPv4 packets that match no rule
-  __u32 event_sample;     
-  __u32 rate_limit_pps;   // for rate limiting
+  __u32 rate_limit_pps;   // for rule-less rate limiting
+  // it is set to 0 for no rate limit
   __u32 rate_limit_burst; 
 };
 
@@ -37,10 +37,9 @@ struct {
     __type(key, struct ipv4_lpm_key);
     __type(value, struct rule);
     __uint(map_flags, BPF_F_NO_PREALLOC); 
-    __uint(max_entries, 65535);
+    __uint(max_entries, MAX_ENTRIES);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } blocked_ips SEC(".maps");
-
 
 
 struct {
@@ -48,9 +47,27 @@ struct {
   __type(key, struct ipv4_lpm_key);
   __type(value, struct rule);
   __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, 65535);
+  __uint(max_entries, MAX_ENTRIES);
   __uint(pinning, LIBBPF_PIN_BY_NAME);
 } allowlist_ips SEC(".maps");
+
+struct ipv4_rate_limit_key{
+  __u8 data[4];  
+};
+
+struct rate_limit{
+  __u32 nspp; // nanoseconds per-packet
+  // basically gap between packets
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __type(key, struct ipv4_lpm_key); // a trie key needs prefixlen
+  __type(value, struct rate_limit);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, MAX_ENTRIES);
+  __uint(pinning, LIBBPF_PIN_BY_NAME);
+} rate_limited_ips SEC(".maps");
 
 
 
@@ -64,6 +81,13 @@ struct {
   __uint(pinning, LIBBPF_PIN_BY_NAME);
 } config SEC(".maps");
 
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, struct ipv4_rate_limit_key);
+  __type(value, __u64); // last time accessed
+} last_time SEC(".maps");
 
 enum verdict {
   V_PASS,            // IPv4, matched no rule
@@ -148,6 +172,8 @@ int xdp_prog(struct xdp_md *ctx){
     return verdict(V_DROP_BLOCKLIST, XDP_DROP);
   }
 
+
+  // Port/Protocol Blocking
   struct proto_port pp = {.proto = ip->protocol};
   struct rule* hit = bpf_map_lookup_elem(&blocked_ports_protocol, &pp);
 
@@ -164,6 +190,27 @@ int xdp_prog(struct xdp_md *ctx){
     __sync_fetch_and_add(&hit->hits, 1);
     return verdict(V_DROP_PORT, XDP_DROP);
   }
+
+  // The rate-limiting section
+  struct ipv4_rate_limit_key ipv4_rl_key = {};
+  __builtin_memcpy(&ipv4_rl_key.data,&ip->saddr,4);
+  __u64 now = bpf_ktime_get_ns();
+  struct rate_limit* rt = bpf_map_lookup_elem(&rate_limited_ips, &key);
+  if(rt){
+    __u64 ts = rt->nspp;
+    __u64 *last_hit = bpf_map_lookup_elem(&last_time, &ipv4_rl_key);
+    if(last_hit){
+      if(now-*last_hit<ts){
+        return verdict(V_DROP_RATE_LIMIT, XDP_DROP);
+      }
+      *last_hit = now;
+    }
+    else{
+      // First encounter of this ip packet
+      bpf_map_update_elem(&last_time,&ipv4_rl_key, &now,BPF_ANY);
+    }
+  }
+  
   // below here, the IP does not match any rule
   __u32 zero = 0;
   struct config* cfg = bpf_map_lookup_elem(&config, &zero);

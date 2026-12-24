@@ -88,7 +88,6 @@ type PortRule struct {
 
 type Config struct {
 	DefaultDrop    bool
-	EventSample    uint32
 	RateLimitPPS   uint32
 	RateLimitBurst uint32
 }
@@ -265,7 +264,6 @@ func readRules(m *ebpf.Map) ([]Rule, error) {
 
 func writeConfig(m *ebpf.Map, c Config) error {
 	raw := dataplaneConfig{
-		EventSample:    c.EventSample,
 		RateLimitPps:   c.RateLimitPPS,
 		RateLimitBurst: c.RateLimitBurst,
 	}
@@ -282,7 +280,6 @@ func readConfig(m *ebpf.Map) (Config, error) {
 	}
 	return Config{
 		DefaultDrop:    raw.DefaultDrop != 0,
-		EventSample:    raw.EventSample,
 		RateLimitPPS:   raw.RateLimitPps,
 		RateLimitBurst: raw.RateLimitBurst,
 	}, nil
