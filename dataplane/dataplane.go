@@ -87,16 +87,16 @@ type PortRule struct {
 	Hits  uint64
 }
 
-// RateLimit caps every source IP inside Prefix at PPS packets per second
+// RateLimit caps every source IP inside Prefix at PPS packets per second on
+// average, of which Burst may arrive back to back
 type RateLimit struct {
 	Prefix netip.Prefix
 	PPS    uint32
+	Burst  uint32
 }
 
 type Config struct {
-	DefaultDrop    bool
-	RateLimitPPS   uint32
-	RateLimitBurst uint32
+	DefaultDrop bool
 }
 
 type Counter struct {
@@ -166,10 +166,12 @@ func PortRules() ([]PortRule, error) {
 	return rules, err
 }
 
-// AddRateLimit limits each source IP in cidr to pps packets per second.
+// AddRateLimit limits each source IP in cidr to pps packets per second, with
+// up to burst packets back to back (1 = evenly spaced packets only).
+// "0.0.0.0/0" sets a default for sources without a more specific limit.
 // Adding an existing cidr again changes its limit
-func AddRateLimit(cidr string, pps uint32) error {
-	return withMap(rateLimitMap, func(m *ebpf.Map) error { return addRateLimit(m, cidr, pps) })
+func AddRateLimit(cidr string, pps, burst uint32) error {
+	return withMap(rateLimitMap, func(m *ebpf.Map) error { return addRateLimit(m, cidr, pps, burst) })
 }
 
 func DeleteRateLimit(cidr string) error {
@@ -290,7 +292,7 @@ func readRules(m *ebpf.Map) ([]Rule, error) {
 
 const nsPerSecond = 1_000_000_000
 
-func addRateLimit(m *ebpf.Map, cidr string, pps uint32) error {
+func addRateLimit(m *ebpf.Map, cidr string, pps, burst uint32) error {
 	key, err := parseLPMKey(cidr)
 	if err != nil {
 		return err
@@ -299,7 +301,10 @@ func addRateLimit(m *ebpf.Map, cidr string, pps uint32) error {
 	if pps == 0 || pps > nsPerSecond {
 		return fmt.Errorf("rate limit for %s must be 1 to %d packets per second, got %d", cidr, nsPerSecond, pps)
 	}
-	if err := m.Put(&key, &dataplaneRateLimit{Nspp: nsPerSecond / pps}); err != nil {
+	if burst == 0 {
+		return fmt.Errorf("rate limit for %s: burst must be at least 1", cidr)
+	}
+	if err := m.Put(&key, &dataplaneRateLimit{Nspp: nsPerSecond / pps, Burst: burst}); err != nil {
 		return fmt.Errorf("adding rate limit for %s: %w", cidr, err)
 	}
 	return nil
@@ -318,16 +323,14 @@ func readRateLimits(m *ebpf.Map) ([]RateLimit, error) {
 		limits = append(limits, RateLimit{
 			Prefix: netip.PrefixFrom(netip.AddrFrom4(key.Data), int(key.Prefixlen)),
 			PPS:    nsPerSecond / val.Nspp,
+			Burst:  val.Burst,
 		})
 	}
 	return limits, it.Err()
 }
 
 func writeConfig(m *ebpf.Map, c Config) error {
-	raw := dataplaneConfig{
-		RateLimitPps:   c.RateLimitPPS,
-		RateLimitBurst: c.RateLimitBurst,
-	}
+	raw := dataplaneConfig{}
 	if c.DefaultDrop {
 		raw.DefaultDrop = 1
 	}
@@ -339,11 +342,7 @@ func readConfig(m *ebpf.Map) (Config, error) {
 	if err := m.Lookup(uint32(0), &raw); err != nil {
 		return Config{}, err
 	}
-	return Config{
-		DefaultDrop:    raw.DefaultDrop != 0,
-		RateLimitPPS:   raw.RateLimitPps,
-		RateLimitBurst: raw.RateLimitBurst,
-	}, nil
+	return Config{DefaultDrop: raw.DefaultDrop != 0}, nil
 }
 
 func readStats(m *ebpf.Map) ([]Counter, error) {

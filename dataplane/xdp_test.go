@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
@@ -125,7 +126,7 @@ func TestAllowlistBeatsBlocklist(t *testing.T) {
 func TestDefaultDrop(t *testing.T) {
 	objs := loadForTest(t)
 	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
-	want := Config{DefaultDrop: true, RateLimitPPS: 2, RateLimitBurst: 3}
+	want := Config{DefaultDrop: true}
 	if err := writeConfig(objs.Config, want); err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +227,7 @@ func TestPortRuleNeedsTCPOrUDP(t *testing.T) {
 func TestRateLimit(t *testing.T) {
 	objs := loadForTest(t)
 	// 1 per second: the test's packets arrive well within the gap
-	if err := addRateLimit(objs.RateLimitedIps, "1.1.0.0/16", 1); err != nil {
+	if err := addRateLimit(objs.RateLimitedIps, "1.1.0.0/16", 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, objs, packet("1.1.1.1"), xdpPass, "first packet")
@@ -244,7 +245,7 @@ func TestRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := RateLimit{Prefix: netip.MustParsePrefix("1.1.0.0/16"), PPS: 1}
+	want := RateLimit{Prefix: netip.MustParsePrefix("1.1.0.0/16"), PPS: 1, Burst: 1}
 	if len(limits) != 1 || limits[0] != want {
 		t.Errorf("limits: got %v, want [%v]", limits, want)
 	}
@@ -256,10 +257,31 @@ func TestRateLimit(t *testing.T) {
 }
 
 // Needs no root: the limit is rejected before the map is used.
-func TestRateLimitNeedsValidPPS(t *testing.T) {
-	for _, pps := range []uint32{0, nsPerSecond + 1} {
-		if err := addRateLimit(nil, "1.1.1.1", pps); err == nil {
-			t.Errorf("pps %d: expected an error", pps)
+func TestRateLimitNeedsValidNumbers(t *testing.T) {
+	for _, l := range []RateLimit{{PPS: 0, Burst: 1}, {PPS: nsPerSecond + 1, Burst: 1}, {PPS: 1, Burst: 0}} {
+		if err := addRateLimit(nil, "1.1.1.1", l.PPS, l.Burst); err == nil {
+			t.Errorf("pps %d, burst %d: expected an error", l.PPS, l.Burst)
 		}
 	}
+}
+
+func TestRateLimitBurst(t *testing.T) {
+	objs := loadForTest(t)
+	// the /0 is the default, the /32 overrides it
+	if err := addRateLimit(objs.RateLimitedIps, "0.0.0.0/0", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := addRateLimit(objs.RateLimitedIps, "1.1.1.1", 5, 3); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		expect(t, objs, packet("1.1.1.1"), xdpPass, "within the burst")
+	}
+	expect(t, objs, packet("1.1.1.1"), xdpDrop, "burst used up")
+	expect(t, objs, packet("8.8.8.8"), xdpPass, "first packet under the default")
+	expect(t, objs, packet("8.8.8.8"), xdpDrop, "the default has no burst")
+
+	time.Sleep(250 * time.Millisecond) // one 200 ms gap
+	expect(t, objs, packet("1.1.1.1"), xdpPass, "one packet earned back")
+	expect(t, objs, packet("1.1.1.1"), xdpDrop, "but only one")
 }

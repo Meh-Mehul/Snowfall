@@ -26,9 +26,6 @@ struct rule{
 // global rule store
 struct config{
   __u32 default_drop;     // 1 = drop IPv4 packets that match no rule
-  __u32 rate_limit_pps;   // for rule-less rate limiting
-  // it is set to 0 for no rate limit
-  __u32 rate_limit_burst; 
 };
 
 
@@ -58,6 +55,7 @@ struct ipv4_rate_limit_key{
 struct rate_limit{
   __u32 nspp; // nanoseconds per-packet
   // basically gap between packets
+  __u32 burst; // packets allowed back to back, at least 1
 };
 
 struct {
@@ -86,7 +84,7 @@ struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, MAX_ENTRIES);
   __type(key, struct ipv4_rate_limit_key);
-  __type(value, __u64); // last time accessed
+  __type(value, __u64); // when the source is next on schedule
 } last_time SEC(".maps");
 
 enum verdict {
@@ -197,17 +195,22 @@ int xdp_prog(struct xdp_md *ctx){
   __u64 now = bpf_ktime_get_ns();
   struct rate_limit* rt = bpf_map_lookup_elem(&rate_limited_ips, &key);
   if(rt){
-    __u64 ts = rt->nspp;
-    __u64 *last_hit = bpf_map_lookup_elem(&last_time, &ipv4_rl_key);
-    if(last_hit){
-      if(now-*last_hit<ts){
-        return verdict(V_DROP_RATE_LIMIT, XDP_DROP);
-      }
-      *last_hit = now;
+    __u64 *last = bpf_map_lookup_elem(&last_time, &ipv4_rl_key);
+    __u64 next = last ? *last : 0;
+    if(next < now){
+      next = now; // was quiet, so the full burst is available
+    }
+    // each accepted packet moves next one gap ahead of now
+    if(next - now > (__u64)rt->nspp * (rt->burst - 1)){
+      return verdict(V_DROP_RATE_LIMIT, XDP_DROP);
+    }
+    next += rt->nspp;
+    if(last){
+      *last = next;
     }
     else{
       // First encounter of this ip packet
-      bpf_map_update_elem(&last_time,&ipv4_rl_key, &now,BPF_ANY);
+      bpf_map_update_elem(&last_time, &ipv4_rl_key, &next, BPF_ANY);
     }
   }
   
