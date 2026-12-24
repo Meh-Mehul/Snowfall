@@ -222,3 +222,44 @@ func TestPortRuleNeedsTCPOrUDP(t *testing.T) {
 		t.Error("icmp with a port: expected an error")
 	}
 }
+
+func TestRateLimit(t *testing.T) {
+	objs := loadForTest(t)
+	// 1 per second: the test's packets arrive well within the gap
+	if err := addRateLimit(objs.RateLimitedIps, "1.1.0.0/16", 1); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, objs, packet("1.1.1.1"), xdpPass, "first packet")
+	expect(t, objs, packet("1.1.1.1"), xdpDrop, "second packet is too early")
+	expect(t, objs, packet("1.1.1.2"), xdpPass, "each IP has its own limit")
+	expect(t, objs, packet("8.8.8.8"), xdpPass, "outside the prefix")
+	expect(t, objs, packet("8.8.8.8"), xdpPass, "outside the prefix")
+
+	expectStats(t, objs, map[string]uint64{
+		"passed":               4,
+		"dropped (rate limit)": 1,
+	})
+
+	limits, err := readRateLimits(objs.RateLimitedIps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := RateLimit{Prefix: netip.MustParsePrefix("1.1.0.0/16"), PPS: 1}
+	if len(limits) != 1 || limits[0] != want {
+		t.Errorf("limits: got %v, want [%v]", limits, want)
+	}
+
+	if err := deleteRule(objs.RateLimitedIps, "1.1.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, objs, packet("1.1.1.1"), xdpPass, "limit was deleted")
+}
+
+// Needs no root: the limit is rejected before the map is used.
+func TestRateLimitNeedsValidPPS(t *testing.T) {
+	for _, pps := range []uint32{0, nsPerSecond + 1} {
+		if err := addRateLimit(nil, "1.1.1.1", pps); err == nil {
+			t.Errorf("pps %d: expected an error", pps)
+		}
+	}
+}

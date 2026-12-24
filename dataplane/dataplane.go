@@ -18,8 +18,9 @@ import (
 // State maintanence and other stuff to be managed by
 // a bigger control plane (Snowctl)
 const (
-	pinDir  = "/sys/fs/bpf/snowfall"
-	linkPin = pinDir + "/xdp_link"
+	pinDir       = "/sys/fs/bpf/snowfall"
+	linkPin      = pinDir + "/xdp_link"
+	rateLimitMap = "rate_limited_ips"
 )
 
 // IP protocol numbers that have ports
@@ -84,6 +85,12 @@ type PortRule struct {
 	Proto uint8 // IP protocol number: 1 ICMP, 6 TCP, 17 UDP
 	Port  uint16
 	Hits  uint64
+}
+
+// RateLimit caps every source IP inside Prefix at PPS packets per second
+type RateLimit struct {
+	Prefix netip.Prefix
+	PPS    uint32
 }
 
 type Config struct {
@@ -157,6 +164,25 @@ func PortRules() ([]PortRule, error) {
 		return err
 	})
 	return rules, err
+}
+
+// AddRateLimit limits each source IP in cidr to pps packets per second.
+// Adding an existing cidr again changes its limit
+func AddRateLimit(cidr string, pps uint32) error {
+	return withMap(rateLimitMap, func(m *ebpf.Map) error { return addRateLimit(m, cidr, pps) })
+}
+
+func DeleteRateLimit(cidr string) error {
+	return withMap(rateLimitMap, func(m *ebpf.Map) error { return deleteRule(m, cidr) })
+}
+
+func RateLimits() ([]RateLimit, error) {
+	var limits []RateLimit
+	err := withMap(rateLimitMap, func(m *ebpf.Map) (err error) {
+		limits, err = readRateLimits(m)
+		return err
+	})
+	return limits, err
 }
 
 func SetConfig(c Config) error {
@@ -260,6 +286,41 @@ func readRules(m *ebpf.Map) ([]Rule, error) {
 		})
 	}
 	return rules, it.Err()
+}
+
+const nsPerSecond = 1_000_000_000
+
+func addRateLimit(m *ebpf.Map, cidr string, pps uint32) error {
+	key, err := parseLPMKey(cidr)
+	if err != nil {
+		return err
+	}
+	// above nsPerSecond the gap would round down to 0, which is no limit
+	if pps == 0 || pps > nsPerSecond {
+		return fmt.Errorf("rate limit for %s must be 1 to %d packets per second, got %d", cidr, nsPerSecond, pps)
+	}
+	if err := m.Put(&key, &dataplaneRateLimit{Nspp: nsPerSecond / pps}); err != nil {
+		return fmt.Errorf("adding rate limit for %s: %w", cidr, err)
+	}
+	return nil
+}
+
+// The map stores a gap in whole nanoseconds, so a PPS above ~31000 may read
+// back slightly higher than it was set.
+func readRateLimits(m *ebpf.Map) ([]RateLimit, error) {
+	var (
+		limits []RateLimit
+		key    dataplaneIpv4LpmKey
+		val    dataplaneRateLimit
+	)
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		limits = append(limits, RateLimit{
+			Prefix: netip.PrefixFrom(netip.AddrFrom4(key.Data), int(key.Prefixlen)),
+			PPS:    nsPerSecond / val.Nspp,
+		})
+	}
+	return limits, it.Err()
 }
 
 func writeConfig(m *ebpf.Map, c Config) error {
