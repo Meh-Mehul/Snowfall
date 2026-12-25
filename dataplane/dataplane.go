@@ -21,6 +21,7 @@ const (
 	pinDir       = "/sys/fs/bpf/snowfall"
 	linkPin      = pinDir + "/xdp_link"
 	rateLimitMap = "rate_limited_ips"
+	domainMap    = "blocked_domains"
 )
 
 // IP protocol numbers that have ports
@@ -93,6 +94,12 @@ type RateLimit struct {
 	Prefix netip.Prefix
 	PPS    uint32
 	Burst  uint32
+}
+
+// DomainRule blocks a domain and all its subdomains
+type DomainRule struct {
+	Domain string
+	Hits   uint64
 }
 
 type Config struct {
@@ -185,6 +192,26 @@ func RateLimits() ([]RateLimit, error) {
 		return err
 	})
 	return limits, err
+}
+
+// AddDomain blocks a domain and all its subdomains, by turning DNS replies
+// for them into "no such domain".
+// Like AddRule, it resets the hit counter of an existing rule
+func AddDomain(domain string) error {
+	return withMap(domainMap, func(m *ebpf.Map) error { return addDomain(m, domain) })
+}
+
+func DeleteDomain(domain string) error {
+	return withMap(domainMap, func(m *ebpf.Map) error { return deleteDomain(m, domain) })
+}
+
+func Domains() ([]DomainRule, error) {
+	var rules []DomainRule
+	err := withMap(domainMap, func(m *ebpf.Map) (err error) {
+		rules, err = readDomains(m)
+		return err
+	})
+	return rules, err
 }
 
 func SetConfig(c Config) error {
@@ -327,6 +354,86 @@ func readRateLimits(m *ebpf.Map) ([]RateLimit, error) {
 		})
 	}
 	return limits, it.Err()
+}
+
+// parseDomain builds the same key as block_dns in dataplane.c: the name as it
+// is in a packet (7example3com), in lowercase and reversed.
+func parseDomain(domain string) (dataplaneDnsKey, error) {
+	var (
+		key  dataplaneDnsKey
+		wire []byte
+	)
+	for _, label := range strings.Split(strings.TrimSuffix(strings.ToLower(domain), "."), ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return key, fmt.Errorf("invalid domain %q: each part must be 1 to 63 characters", domain)
+		}
+		for _, c := range label {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return key, fmt.Errorf("invalid domain %q: unexpected character %q", domain, c)
+			}
+		}
+		wire = append(wire, byte(len(label)))
+		wire = append(wire, label...)
+	}
+	// block_dns skips names that don't fit with their final 0 byte
+	if len(wire) >= len(key.Name) {
+		return key, fmt.Errorf("invalid domain %q: longer than %d characters", domain, len(key.Name)-2)
+	}
+	for i, c := range wire {
+		key.Name[len(wire)-1-i] = c
+	}
+	key.Prefixlen = uint32(len(wire) * 8)
+	return key, nil
+}
+
+// domainFromKey is the reverse of parseDomain
+func domainFromKey(key dataplaneDnsKey) string {
+	var labels []string
+	for end := int(key.Prefixlen / 8); end > 0; {
+		n := int(key.Name[end-1]) // the label's length
+		label := make([]byte, n)
+		for i := range label {
+			label[i] = key.Name[end-2-i]
+		}
+		labels = append(labels, string(label))
+		end -= n + 1
+	}
+	return strings.Join(labels, ".")
+}
+
+func addDomain(m *ebpf.Map, domain string) error {
+	key, err := parseDomain(domain)
+	if err != nil {
+		return err
+	}
+	if err := m.Put(&key, &dataplaneRule{}); err != nil {
+		return fmt.Errorf("adding %s: %w", domain, err)
+	}
+	return nil
+}
+
+func deleteDomain(m *ebpf.Map, domain string) error {
+	key, err := parseDomain(domain)
+	if err != nil {
+		return err
+	}
+	if err := m.Delete(&key); err != nil {
+		return fmt.Errorf("deleting %s: %w", domain, err)
+	}
+	return nil
+}
+
+func readDomains(m *ebpf.Map) ([]DomainRule, error) {
+	var (
+		rules []DomainRule
+		key   dataplaneDnsKey
+		val   dataplaneRule
+	)
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		rules = append(rules, DomainRule{Domain: domainFromKey(key), Hits: val.Hits})
+	}
+	return rules, it.Err()
 }
 
 func writeConfig(m *ebpf.Map, c Config) error {

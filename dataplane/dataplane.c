@@ -4,6 +4,7 @@
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <linux/in.h>
+#include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
@@ -132,6 +133,89 @@ struct {
   __uint(pinning, LIBBPF_PIN_BY_NAME);
 } blocked_ports_protocol SEC(".maps");
 
+// taken from :
+// https://oneuptime.com/blog/post/2026-01-07-ebpf-dns-monitoring/view#understanding-dns-and-ebpf-integration
+#define DNS_NAME_MAX 64
+
+struct dns_hdr{
+  __be16 id;
+  __be16 flags;
+  __be16 qdcount; // questions
+  __be16 ancount; // answers
+  __be16 nscount;
+  __be16 arcount;
+} __attribute__((packed));
+
+// The name as it is in the packet (7example3com), but reversed and in
+// lowercase, so that a rule for example.com is a prefix of www.example.com
+struct dns_key{
+  __u32 prefixlen;
+  __u8 name[DNS_NAME_MAX];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __type(key, struct dns_key);
+  __type(value, struct rule);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, MAX_ENTRIES);
+  __uint(pinning, LIBBPF_PIN_BY_NAME);
+} blocked_domains SEC(".maps");
+
+static __always_inline int block_dns(struct iphdr* ip, void* data_end){
+  if(ip->protocol != IPPROTO_UDP || ip->ihl != 5 || (ip->frag_off & bpf_htons(0x1FFF))){
+    return 0;
+  }
+  struct udphdr* udp = (void*)(ip+1);
+  struct dns_hdr* dns = (void*)(udp+1);
+
+  // Since DNS Runs on Port 53
+  if((void*)(dns+1) > data_end || udp->source != bpf_htons(53)){
+    return 0;
+  }
+  if(!(dns->flags & bpf_htons(0x8000)) || dns->qdcount != bpf_htons(1)){
+    return 0; // not a reply, or not exactly one question
+  }
+  // Taken from the blog
+  // the question's name ends with a 0 byte
+  __u8* name = (void*)(dns+1);
+  __u32 len = 0;
+  for(; len < DNS_NAME_MAX; len++){
+    if((void*)(name+len+1) > data_end){
+      return 0;
+    }
+    if(name[len] == 0){
+      break;
+    }
+  }
+  if(len == 0 || len == DNS_NAME_MAX){
+    return 0;
+  }
+
+  struct dns_key key = {.prefixlen = len*8};
+  // Building the name
+  for(__u32 i = 0; i < DNS_NAME_MAX && i < len; i++){
+    __u8* c = name + ((len-1-i) & (DNS_NAME_MAX-1));
+    if((void*)(c+1) > data_end){
+      return 0;
+    }
+    // All lower case
+    key.name[i] = (*c >= 'A' && *c <= 'Z') ? *c + 32 : *c;
+  }
+  struct rule* blocked = bpf_map_lookup_elem(&blocked_domains, &key);
+  if(!blocked){
+    return 0;
+  }
+  __sync_fetch_and_add(&blocked->hits, 1);
+  // Sets the flag to NXDOMAIN which is 3
+  dns->flags = (dns->flags & bpf_htons(0xFDF0)) | bpf_htons(3);
+  dns->ancount = 0;
+  dns->nscount = 0;
+  dns->arcount = 0;
+  udp->check = 0; 
+  return 1;
+}
+
 
 SEC("xdp")
 int xdp_prog(struct xdp_md *ctx){
@@ -151,6 +235,11 @@ int xdp_prog(struct xdp_md *ctx){
   if((void*)(ip+1)>data_end){
     return verdict(V_PASS_NOT_IPV4, XDP_PASS);
   }
+  // before the allowlist, as the DNS server itself may be allowlisted
+  if(block_dns(ip, data_end)){
+    return verdict(V_DNS_BLOCKED, XDP_PASS);
+  }
+
   // no need for earlier ntohl 
   // as it was messing up the 
   // LPM for lower byte orders.

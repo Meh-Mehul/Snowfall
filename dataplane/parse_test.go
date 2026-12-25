@@ -1,6 +1,9 @@
 package dataplane
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseLPMKey(t *testing.T) {
 	good := map[string]dataplaneIpv4LpmKey{
@@ -16,6 +19,33 @@ func TestParseLPMKey(t *testing.T) {
 	for _, in := range []string{"", "hello", "1.2.3.4/33", "::1", "::1/64"} {
 		if _, err := parseLPMKey(in); err == nil {
 			t.Errorf("%q: expected an error", in)
+		}
+	}
+}
+
+func TestParseDomain(t *testing.T) {
+	key, err := parseDomain("Example.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "moc\x03elpmaxe\x07"
+	if got := string(key.Name[:key.Prefixlen/8]); got != want {
+		t.Errorf("key: got %q, want %q", got, want)
+	}
+
+	longest := strings.Repeat("a", 58) + ".com" // 62 characters
+	for _, d := range []string{"com", "example.com", "a.b-c.x_1.org", longest} {
+		key, err := parseDomain(d)
+		if err != nil {
+			t.Errorf("%s: %s", d, err)
+		} else if got := domainFromKey(key); got != d {
+			t.Errorf("round trip: got %q, want %q", got, d)
+		}
+	}
+
+	for _, d := range []string{"", ".", "a..com", "*.example.com", "exa mple.com", "ex\u00e4mple.com", "a" + longest, strings.Repeat("a", 64)} {
+		if _, err := parseDomain(d); err == nil {
+			t.Errorf("%q: expected an error", d)
 		}
 	}
 }

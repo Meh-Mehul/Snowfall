@@ -1,9 +1,11 @@
 package dataplane
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,4 +286,70 @@ func TestRateLimitBurst(t *testing.T) {
 	time.Sleep(250 * time.Millisecond) // one 200 ms gap
 	expect(t, objs, packet("1.1.1.1"), xdpPass, "one packet earned back")
 	expect(t, objs, packet("1.1.1.1"), xdpDrop, "but only one")
+}
+
+// dnsReply builds a DNS reply from src with one question and one fake answer.
+func dnsReply(src, domain string) []byte {
+	pkt := packet(src)
+	pkt[14+9] = protoUDP
+	pkt = append(pkt, 0, 53, 0x30, 0x39, 0, 0, 0xAB, 0xCD) // UDP: port 53 to 12345, checksum
+	pkt = append(pkt, 0x12, 0x34, 0x83, 0x80)              // DNS: id, flags (reply, truncated)
+	pkt = append(pkt, 0, 1, 0, 1, 0, 0, 0, 0)              // 1 question, 1 answer
+	for _, label := range strings.Split(domain, ".") {
+		pkt = append(pkt, byte(len(label)))
+		pkt = append(pkt, label...)
+	}
+	pkt = append(pkt, 0, 0, 1, 0, 1)        // end of name, type A, class IN
+	return append(pkt, make([]byte, 16)...) // the answer
+}
+
+func TestBlockDomain(t *testing.T) {
+	objs := loadForTest(t)
+	if err := addDomain(objs.BlockedDomains, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	mustAddRule(t, objs.AllowlistIps, "1.1.1.1")
+
+	const udp, dns = 14 + 20, 14 + 20 + 8
+	check := func(pkt []byte, blocked bool, why string) {
+		t.Helper()
+		want := bytes.Clone(pkt)
+		if blocked {
+			copy(want[udp+6:], []byte{0, 0})                               // no checksum
+			copy(want[dns+2:], []byte{0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0}) // not truncated, NXDOMAIN, no answers
+		}
+		opts := &ebpf.RunOptions{Data: pkt, DataOut: make([]byte, len(pkt)+256)}
+		action, err := objs.XdpProg.Run(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if action != xdpPass {
+			t.Errorf("%s: got action %d, want pass", why, action)
+		}
+		if !bytes.Equal(opts.DataOut, want) {
+			t.Errorf("%s: packet is\n% x, want\n% x", why, opts.DataOut, want)
+		}
+	}
+	check(dnsReply("8.8.8.8", "example.com"), true, "the domain itself")
+	check(dnsReply("8.8.8.8", "www.EXAMPLE.com"), true, "a subdomain, in mixed case")
+	check(dnsReply("1.1.1.1", "example.com"), true, "from an allowlisted server")
+	check(dnsReply("8.8.8.8", "notexample.com"), false, "another domain with the same ending")
+	check(dnsReply("8.8.8.8", "example.org"), false, "another domain")
+	check(dnsReply("8.8.8.8", "example.com")[:dns+12+5], false, "cut off inside the name")
+
+	expectStats(t, objs, map[string]uint64{"dns blocked": 3, "passed": 3})
+
+	rules, err := readDomains(objs.BlockedDomains)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DomainRule{Domain: "example.com", Hits: 3}
+	if len(rules) != 1 || rules[0] != want {
+		t.Errorf("domains: got %v, want [%v]", rules, want)
+	}
+
+	if err := deleteDomain(objs.BlockedDomains, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	check(dnsReply("8.8.8.8", "example.com"), false, "rule was deleted")
 }
