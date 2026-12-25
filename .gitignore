@@ -3,3 +3,4 @@ Snowfall
 *bpfel.go
 *bpfeb.go
 *.test
+/snowctl

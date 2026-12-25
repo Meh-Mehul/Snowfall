@@ -12,19 +12,19 @@ func TestParseLPMKey(t *testing.T) {
 		"10.1.2.3/8": {Prefixlen: 8, Data: [4]uint8{10, 0, 0, 0}},
 	}
 	for in, want := range good {
-		if got, err := parseLPMKey(in); err != nil || got != want {
+		if got, err := ParseLPMKey(in); err != nil || got != want {
 			t.Errorf("%q: got %v, %v; want %v", in, got, err, want)
 		}
 	}
 	for _, in := range []string{"", "hello", "1.2.3.4/33", "::1", "::1/64"} {
-		if _, err := parseLPMKey(in); err == nil {
+		if _, err := ParseLPMKey(in); err == nil {
 			t.Errorf("%q: expected an error", in)
 		}
 	}
 }
 
 func TestParseDomain(t *testing.T) {
-	key, err := parseDomain("Example.com.")
+	key, err := ParseDomain("Example.com.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestParseDomain(t *testing.T) {
 
 	longest := strings.Repeat("a", 58) + ".com" // 62 characters
 	for _, d := range []string{"com", "example.com", "a.b-c.x_1.org", longest} {
-		key, err := parseDomain(d)
+		key, err := ParseDomain(d)
 		if err != nil {
 			t.Errorf("%s: %s", d, err)
 		} else if got := domainFromKey(key); got != d {
@@ -44,7 +44,7 @@ func TestParseDomain(t *testing.T) {
 	}
 
 	for _, d := range []string{"", ".", "a..com", "*.example.com", "exa mple.com", "ex\u00e4mple.com", "a" + longest, strings.Repeat("a", 64)} {
-		if _, err := parseDomain(d); err == nil {
+		if _, err := ParseDomain(d); err == nil {
 			t.Errorf("%q: expected an error", d)
 		}
 	}

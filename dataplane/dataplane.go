@@ -30,7 +30,7 @@ const (
 	protoUDP = 17
 )
 
-func parseLPMKey(s string) (dataplaneIpv4LpmKey, error) {
+func ParseLPMKey(s string) (dataplaneIpv4LpmKey, error) {
 	cidr := s
 	if !strings.Contains(cidr, "/") {
 		cidr += "/32" // just to be consisent
@@ -249,7 +249,7 @@ func Stats() {
 }
 
 func addRule(m *ebpf.Map, cidr string) error {
-	key, err := parseLPMKey(cidr)
+	key, err := ParseLPMKey(cidr)
 	if err != nil {
 		return err
 	}
@@ -259,10 +259,17 @@ func addRule(m *ebpf.Map, cidr string) error {
 	return nil
 }
 
-func addPortRule(m *ebpf.Map, proto uint8, port uint16) error {
+func CheckPortRule(proto uint8, port uint16) error {
 	// only TCP and UDP ports are read, so any other port rule never matches
 	if port != 0 && proto != protoTCP && proto != protoUDP {
 		return fmt.Errorf("protocol %d has no ports, use port 0 to block all of it", proto)
+	}
+	return nil
+}
+
+func addPortRule(m *ebpf.Map, proto uint8, port uint16) error {
+	if err := CheckPortRule(proto, port); err != nil {
+		return err
 	}
 	if err := m.Put(&dataplaneProtoPort{Proto: proto, Port: port}, &dataplaneRule{}); err != nil {
 		return fmt.Errorf("adding protocol %d port %d: %w", proto, port, err)
@@ -291,7 +298,7 @@ func readPortRules(m *ebpf.Map) ([]PortRule, error) {
 }
 
 func deleteRule(m *ebpf.Map, cidr string) error {
-	key, err := parseLPMKey(cidr)
+	key, err := ParseLPMKey(cidr)
 	if err != nil {
 		return err
 	}
@@ -319,9 +326,8 @@ func readRules(m *ebpf.Map) ([]Rule, error) {
 
 const nsPerSecond = 1_000_000_000
 
-func addRateLimit(m *ebpf.Map, cidr string, pps, burst uint32) error {
-	key, err := parseLPMKey(cidr)
-	if err != nil {
+func CheckRateLimit(cidr string, pps, burst uint32) error {
+	if _, err := ParseLPMKey(cidr); err != nil {
 		return err
 	}
 	// above nsPerSecond the gap would round down to 0, which is no limit
@@ -330,6 +336,17 @@ func addRateLimit(m *ebpf.Map, cidr string, pps, burst uint32) error {
 	}
 	if burst == 0 {
 		return fmt.Errorf("rate limit for %s: burst must be at least 1", cidr)
+	}
+	return nil
+}
+
+func addRateLimit(m *ebpf.Map, cidr string, pps, burst uint32) error {
+	if err := CheckRateLimit(cidr, pps, burst); err != nil {
+		return err
+	}
+	key, err := ParseLPMKey(cidr)
+	if err != nil {
+		return err
 	}
 	if err := m.Put(&key, &dataplaneRateLimit{Nspp: nsPerSecond / pps, Burst: burst}); err != nil {
 		return fmt.Errorf("adding rate limit for %s: %w", cidr, err)
@@ -356,9 +373,9 @@ func readRateLimits(m *ebpf.Map) ([]RateLimit, error) {
 	return limits, it.Err()
 }
 
-// parseDomain builds the same key as block_dns in dataplane.c: the name as it
+// ParseDomain builds the same key as block_dns in dataplane.c: the name as it
 // is in a packet (7example3com), in lowercase and reversed.
-func parseDomain(domain string) (dataplaneDnsKey, error) {
+func ParseDomain(domain string) (dataplaneDnsKey, error) {
 	var (
 		key  dataplaneDnsKey
 		wire []byte
@@ -386,7 +403,7 @@ func parseDomain(domain string) (dataplaneDnsKey, error) {
 	return key, nil
 }
 
-// domainFromKey is the reverse of parseDomain
+// domainFromKey is the reverse of ParseDomain
 func domainFromKey(key dataplaneDnsKey) string {
 	var labels []string
 	for end := int(key.Prefixlen / 8); end > 0; {
@@ -402,7 +419,7 @@ func domainFromKey(key dataplaneDnsKey) string {
 }
 
 func addDomain(m *ebpf.Map, domain string) error {
-	key, err := parseDomain(domain)
+	key, err := ParseDomain(domain)
 	if err != nil {
 		return err
 	}
@@ -413,7 +430,7 @@ func addDomain(m *ebpf.Map, domain string) error {
 }
 
 func deleteDomain(m *ebpf.Map, domain string) error {
-	key, err := parseDomain(domain)
+	key, err := ParseDomain(domain)
 	if err != nil {
 		return err
 	}

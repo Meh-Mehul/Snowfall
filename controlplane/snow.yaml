@@ -1,0 +1,16 @@
+# Sample state, use it with: sudo ./snowctl apply -f controlplane/snow.yaml
+apiVersion: snowfall/v1
+kind: Firewall
+spec:
+  interface: lo        # eth0 if left out
+  defaultDrop: false   # true = drop everything that matches no rule
+  allow: []
+  block:
+    - 1.1.0.0/16
+  ports: []
+  #  - {protocol: tcp, port: 23}
+  #  - {protocol: icmp}             # no port = the whole protocol
+  rateLimits: []
+  #  - {source: 0.0.0.0/0, pps: 500, burst: 50}
+  domains:             # subdomains are blocked too
+    - example.com
