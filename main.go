@@ -16,14 +16,18 @@ func main() {
 		dp.Stats()
 		return
 	}
-	if err := dp.Up("eth0"); err != nil {
+	if err := dp.Up("lo"); err != nil {
 		log.Fatalf("Starting Snowfall: %s", err)
 	}
 	if err := dp.AddRule(dp.Blocklist, "1.1.0.0/16"); err != nil {
 		log.Fatalf("Adding test rule: %s", err)
 	}
 
-	if err := dp.AddPortRule(1, 0); err != nil { // block all ICMP
-		log.Fatalf("Adding port rule: %s", err)
+	// if err := dp.AddPortRule(1, 0); err != nil { // block all ICMP
+	// 	log.Fatalf("Adding port rule: %s", err)
+	// }
+
+	if err := dp.AddDomain("example.com"); err != nil { // and its subdomains
+		log.Fatalf("Adding test domain: %s", err)
 	}
 }
