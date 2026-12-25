@@ -1,4 +1,4 @@
-module github.com/Meh-Mehul/Snowfall
+module github.com/Meh-Mehul/Snowfall/snowctl
 
 go 1.25.0
 

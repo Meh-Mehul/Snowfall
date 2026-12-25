@@ -1,12 +1,8 @@
-// snowctl, Snowfall's control plane. It only talks to the data plane through
-// the exported functions of the dataplane package.
-//
-// Build it from the project's root: go build -o snowctl ./controlplane
-package main
+package controlplane
 
 import (
 	"fmt"
-	dp "github.com/Meh-Mehul/Snowfall/dataplane"
+	dp "github.com/Meh-Mehul/Snowfall/snowctl/dataplane"
 	"log"
 	"os"
 )
@@ -20,9 +16,10 @@ const usage = `Usage: snowctl <command>
   stats            print the packet counters
 `
 
-func main() {
+// Run executes one snowctl command. args is the command line without the
+// program name. It exits the program if the command fails.
+func Run(args []string) {
 	log.SetFlags(0)
-	args := os.Args[1:]
 	var err error
 	switch {
 	case len(args) == 3 && args[0] == "apply" && args[1] == "-f":

@@ -1,11 +1,11 @@
-package main
+package controlplane
 
 // State machine management helpers for control plane
 import (
 	"bytes"
 	"errors"
 	"fmt"
-	dp "github.com/Meh-Mehul/Snowfall/dataplane"
+	dp "github.com/Meh-Mehul/Snowfall/snowctl/dataplane"
 	"go.yaml.in/yaml/v3"
 	"io"
 	"os"
